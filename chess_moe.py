@@ -19,30 +19,20 @@ Stages:
     play        UCI protocol OR self-play PGN generation
     all         pretrain → rl → export
 
-Examples:
-    # Pretrain (T4, ~14 GB RAM)
-    python chess_moe.py --stage pretrain --batch-size 2048 --steps 100000 --ema
-
-    # RL with PGN save
-    python chess_moe.py --stage rl --rl-iters 200 --rl-games 32 --rl-sims 64 \
-        --rl-save-pgn --ema
-
-    # Play UCI (talks to Stockfish via stdin/stdout)
-    python chess_moe.py --stage play --play-mode uci --uci-sims 1024 --ema
-
-    # Self-play PGNs
-    python chess_moe.py --stage play --play-mode selfplay --play-games 500 \
-        --play-sims 200 --pgn-output /data/selfplay.pgn
-
-    # TPU v5e-8 (multi-chip)
-    python chess_moe.py --stage pretrain --xla-spawn
+Auto-resume:
+    On startup, if args.ckpt is missing in /kaggle/working/, the script copies
+    the newest matching checkpoint from /kaggle/input/*/ to /kaggle/working/.
+    This makes "Save Version → next session → re-run same command" work
+    without any manual copying.
 """
 
 import argparse
+import glob
 import io
 import math
 import os
 import random
+import shutil
 import sys
 import time
 from collections import deque
@@ -56,16 +46,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from datasets import load_dataset
 from torch.utils.data import DataLoader, IterableDataset
-# Add to imports at top of chess_moe.py
-import glob, shutil
 
-# Add inside main(), right after `args = p.parse_args()` and before the resume block:
-if not os.path.exists(args.ckpt):
-    candidates = sorted(glob.glob("/kaggle/input/*/" + os.path.basename(args.ckpt)))
-    if candidates:
-        os.makedirs(os.path.dirname(args.ckpt), exist_ok=True)
-        shutil.copy(candidates[-1], args.ckpt)
-        print(f"[Resume] auto-copied checkpoint from {candidates[-1]}")
 try:
     import torch_xla.core.xla_model as xm
     HAS_XLA = True
@@ -1768,14 +1749,23 @@ def _xla_spawn_main(index, args):
     torch.manual_seed(args.seed)
     cfg = ChessMoEConfig.from_preset(args.preset)
     model = Lc0ChessMoE(cfg).to(device)
+    resume_step, resume_iter = 0, 0
     if os.path.exists(args.ckpt):
         try:
             ck = torch.load(args.ckpt, map_location="cpu")
             model.load_state_dict(ck["model"])
-            print(f"[XLA:{index}] resumed from {args.ckpt}")
+            saved_stage = ck.get("stage", "")
+            if saved_stage == "pretrain":
+                resume_step = ck.get("step", 0)
+            elif saved_stage == "rl":
+                resume_step = args.steps
+                resume_iter = ck.get("rl_iter", 0)
+            print(f"[XLA:{index}] resumed from {args.ckpt} "
+                  f"stage={saved_stage} step={resume_step} rl_iter={resume_iter}")
         except Exception as e:
             print(f"[XLA:{index}] resume failed: {e}")
-    _train_loop(model, args, device, is_tpu=True)
+    _train_loop(model, args, device, is_tpu=True,
+                resume_step=resume_step, resume_iter=resume_iter)
 
 
 def main():
@@ -1829,6 +1819,16 @@ def main():
     p.add_argument("--ema", action="store_true")
     p.add_argument("--xla-spawn", action="store_true")
     args = p.parse_args()
+
+    # ---- Auto-resume: copy checkpoint from /kaggle/input if working copy missing ----
+    if not os.path.exists(args.ckpt):
+        candidates = sorted(glob.glob("/kaggle/input/*/" + os.path.basename(args.ckpt)))
+        if candidates:
+            d = os.path.dirname(args.ckpt)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            shutil.copy(candidates[-1], args.ckpt)
+            print(f"[Resume] auto-copied checkpoint from {candidates[-1]}")
 
     torch.manual_seed(args.seed)
     np.random.seed(args.seed)

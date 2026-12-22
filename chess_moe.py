@@ -1,29 +1,33 @@
 #!/usr/bin/env python3
 """
 Chess MoE — 31M active / 902M total, SF19+LC0+PGN mixed pretraining,
-AlphaZero-style self-play RL, deep PUCT MCTS, UCI play, ONNX INT8 export.
+AlphaZero-style self-play RL (batched MCTS), UCI play, optional ONNX export.
 
 Presets:
     debug              tiny (pipeline testing)
-    dense30m           65M dense, no MoE (T4 baseline)
+    dense30m           65M dense, no MoE
     moe256             67M active / 457M total / 6.9x sparsity
     moe1000_30a_2b     30M active / 2.09B total / 71x sparsity (TPU v5e-8)
-    moe1000_30a_sub1b  31M active / 902M total / 29x sparsity  ← DEFAULT
+    moe1000_30a_sub1b  31.4M active / 902M total / 28.7x sparsity  ← DEFAULT
 
 Install:
     pip install datasets python-chess onnx onnxruntime
 
 Stages:
     pretrain    supervised on SF+LC0+PGN+SF19 mix
-    rl          AlphaZero-style self-play with MCTS
+    rl          AlphaZero-style self-play with batched PUCT MCTS
     play        UCI protocol OR self-play PGN generation
-    all         pretrain → rl → export
+    all         pretrain → rl → optional export
 
 Auto-resume:
-    On startup, if args.ckpt is missing in /kaggle/working/, the script copies
-    the newest matching checkpoint from /kaggle/input/*/ to /kaggle/working/.
-    This makes "Save Version → next session → re-run same command" work
-    without any manual copying.
+    If args.ckpt is missing in /kaggle/working/, the script copies the newest
+    matching checkpoint from /kaggle/input/*/ into /kaggle/working/.
+    Save Version → new session → re-run same command resumes automatically.
+
+T4 16 GB note:
+    moe1000_30a_sub1b has 902M total params (~7.2 GB AdamW state).
+    Use --batch-size 64 on T4 16 GB (or --preset moe256 --batch-size 128).
+    L4 24 GB / TPU v5e-8 can use 256 per chip (--xla-spawn for 8 chips).
 """
 
 import argparse
@@ -36,6 +40,7 @@ import shutil
 import sys
 import time
 from collections import deque
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import chess
@@ -625,7 +630,7 @@ class ChessMoEConfig:
                 expert_init_std=0.02, router_rank=64, policy_rank=128,
                 moe_impl="sparse",
             ),
-            # ---- DEFAULT: 31M active / 902M total / 29x sparsity ----
+            # ---- DEFAULT: ~31.4M active / ~902M total / 28.7x sparsity ----
             "moe1000_30a_sub1b": dict(
                 d_model=384, n_layers=8, n_heads=6,
                 smolgen_hidden=32, smolgen_gen_sz=8, dense_ffn_dim=1536,
@@ -1265,6 +1270,14 @@ def get_cosine_lr(step, total, base_lr, warmup, min_frac=0.1):
     return base_lr * (min_frac + 0.5 * (1.0 - min_frac) * (1.0 + math.cos(math.pi * p)))
 
 
+def _autocast_ctx(device, is_tpu, amp_dtype):
+    if is_tpu:
+        return torch.autocast(device_type="xla", dtype=amp_dtype)
+    if device.type == "cuda":
+        return torch.autocast(device_type="cuda", dtype=amp_dtype)
+    return nullcontext()
+
+
 def pretrain(model, optimizer, loader, args, device, is_tpu, amp_dtype, scaler,
              ema=None, start_step=0):
     model.train()
@@ -1286,8 +1299,7 @@ def pretrain(model, optimizer, loader, args, device, is_tpu, amp_dtype, scaler,
         pol_tgt = sharpen_policy(pol_tgt, T)
         wdl_tgt = clamp_wdl(wdl_tgt)
         optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(device_type="xla" if is_tpu else device.type,
-                            dtype=amp_dtype):
+        with _autocast_ctx(device, is_tpu, amp_dtype):
             pl, wl, ml, aux = model(planes)
             masked = pl.masked_fill(legal_mask < 0.5, -1e4)
             pol_tgt = pol_tgt * legal_mask
@@ -1344,6 +1356,7 @@ def _game_result_white(board):
 
 def _self_play_games(model, device, n_games, n_sims, c_puct, temp_plies, seed,
                      is_tpu=False, syzygy=None, book=None):
+    """Batched self-play: ONE mcts_batch_deep call per ply across all games."""
     rng = random.Random(seed)
     np_rng = np.random.default_rng(seed)
     active = []
@@ -1353,7 +1366,8 @@ def _self_play_games(model, device, n_games, n_sims, c_puct, temp_plies, seed,
                        "positions": [], "state": SearchState(), "moves": []})
     finished = []
     while active:
-        nxt = []
+        # 1) Ensure every active game has a root
+        roots = []
         for g in active:
             root = g["state"].root
             if root is None or root.board.fen() != g["board"].fen():
@@ -1367,10 +1381,16 @@ def _self_play_games(model, device, n_games, n_sims, c_puct, temp_plies, seed,
                     root.terminal_value = -1.0 if g["board"].is_checkmate() else 0.0
                     root.expanded = True
                 g["state"].root = root
-            mcts_batch_deep(model, device, [root], n_sims, c_puct,
-                            add_noise=True, np_rng=np_rng, is_tpu=is_tpu,
-                            tt=g["state"].tt, syzygy=syzygy, book=book,
-                            contempt=0.0)
+            roots.append(root)
+
+        # 2) ONE batched MCTS call across all active games (NN eval batch = len(roots))
+        mcts_batch_deep(model, device, roots, n_sims, c_puct,
+                        add_noise=True, np_rng=np_rng, is_tpu=is_tpu,
+                        tt=None, syzygy=syzygy, book=book, contempt=0.0)
+
+        # 3) Advance every game one ply
+        nxt = []
+        for g, root in zip(active, roots):
             if root.terminal or not root.children:
                 finished.append(g)
                 continue
@@ -1520,8 +1540,7 @@ def rl_train(model, args, device, is_tpu, amp_dtype, scaler, ema=None, start_ite
             pol_tgt = sharpen_policy(pol_tgt, T)
             wdl_tgt = clamp_wdl(wdl_tgt)
             optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type="xla" if is_tpu else device.type,
-                                dtype=amp_dtype):
+            with _autocast_ctx(device, is_tpu, amp_dtype):
                 pl, wl, ml, aux = model(planes)
                 masked = pl.masked_fill(legal_mask < 0.5, -1e4)
                 pol_tgt = pol_tgt * legal_mask
@@ -1713,7 +1732,7 @@ def _train_loop(model, args, device, is_tpu, resume_step=0, resume_iter=0):
     if args.stage in ("pretrain", "all"):
         dataset = build_dataset(args)
         loader = DataLoader(dataset, batch_size=args.batch_size,
-                            num_workers=2, pin_memory=(not is_tpu))
+                            num_workers=0, pin_memory=(not is_tpu))
         optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr,
                                       betas=(0.9, 0.95), weight_decay=0.01)
         if resume_step > 0 and os.path.exists(args.ckpt):
@@ -1740,8 +1759,11 @@ def _train_loop(model, args, device, is_tpu, resume_step=0, resume_iter=0):
                  ema=ema, start_iter=resume_iter)
 
     raw = model.module if isinstance(model, nn.DataParallel) else model
-    export_and_quantize_onnx(raw, "/kaggle/working/chess_moe_fp.onnx",
-                             args.onnx_out)
+    try:
+        export_and_quantize_onnx(raw, "/kaggle/working/chess_moe_fp.onnx",
+                                 args.onnx_out)
+    except Exception as e:
+        print(f"[ONNX] export skipped (non-fatal): {e}")
 
 
 def _xla_spawn_main(index, args):

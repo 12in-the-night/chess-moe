@@ -630,7 +630,6 @@ class ChessMoEConfig:
                 expert_init_std=0.02, router_rank=64, policy_rank=128,
                 moe_impl="sparse",
             ),
-            # ---- DEFAULT: ~31.4M active / ~902M total / 28.7x sparsity ----
             "moe1000_30a_sub1b": dict(
                 d_model=384, n_layers=8, n_heads=6,
                 smolgen_hidden=32, smolgen_gen_sz=8, dense_ffn_dim=1536,
@@ -1366,7 +1365,6 @@ def _self_play_games(model, device, n_games, n_sims, c_puct, temp_plies, seed,
                        "positions": [], "state": SearchState(), "moves": []})
     finished = []
     while active:
-        # 1) Ensure every active game has a root
         roots = []
         for g in active:
             root = g["state"].root
@@ -1383,12 +1381,10 @@ def _self_play_games(model, device, n_games, n_sims, c_puct, temp_plies, seed,
                 g["state"].root = root
             roots.append(root)
 
-        # 2) ONE batched MCTS call across all active games (NN eval batch = len(roots))
         mcts_batch_deep(model, device, roots, n_sims, c_puct,
                         add_noise=True, np_rng=np_rng, is_tpu=is_tpu,
                         tt=None, syzygy=syzygy, book=book, contempt=0.0)
 
-        # 3) Advance every game one ply
         nxt = []
         for g, root in zip(active, roots):
             if root.terminal or not root.children:
